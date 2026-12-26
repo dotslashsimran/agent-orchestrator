@@ -31,11 +31,12 @@ import {
 	subscribeChatDraftBoundaries,
 	type ChatDraftBoundaryKind,
 } from "../lib/chat-draft-boundary";
+import { parseChatDraftBoundaryKinds } from "../../shared/chat-draft-risk";
 import { sessionUiKey } from "../lib/hosts";
 import { agentSwitchTarget, useIsCloudSessionCreator } from "./useCloudAgentSwitch";
 import type { WorkspaceSession } from "../types/workspace";
 import { ComposerErrorNotice } from "../components/chat/AgentSwitchPicker";
-import { readCloudTurnSettings } from "../components/chat/CloudSessionChatSurface";
+import { readCloudTurnSettings, recordCloudTerminalSelection } from "../components/chat/CloudSessionChatSurface";
 import type { ConversationWorkState } from "../components/chat/SessionChatSurface";
 
 type Transition = components["schemas"]["SessionInterfaceTransition"];
@@ -133,9 +134,12 @@ export function useSessionInterfaceSwitch(sessionId: string, session: WorkspaceS
 		() => getChatDraftBoundaries(owner),
 		() => getChatDraftBoundaries(owner),
 	);
-	const confirmUnsafeDraftLeave = useCallback((): Promise<DraftDecision> => {
+	// `also` adds risks the leave takes with it from elsewhere, such as other
+	// sessions' chats shown in this view's split panes.
+	const confirmUnsafeDraftLeave = useCallback((also: readonly ChatDraftBoundaryKind[] = []): Promise<DraftDecision> => {
 		flushPendingChatDrafts();
-		const active = getChatDraftBoundaries(owner);
+		const own = getChatDraftBoundaries(owner);
+		const active = also.length > 0 ? (parseChatDraftBoundaryKinds([...own, ...also]) ?? own) : own;
 		if (active.length === 0) return Promise.resolve({ kind: "safe" });
 		const pending = pendingDraftDecisionRef.current;
 		if (pending?.owner === owner) return pending.promise;
@@ -234,6 +238,14 @@ export function useSessionInterfaceSwitch(sessionId: string, session: WorkspaceS
 			case "cancelled":
 			case "recovery_required":
 				setConfirmedDraftDiscard(undefined);
+				break;
+			case "activating":
+			case "draining":
+			case "preflighting":
+			case "requested":
+			case "source_stopped":
+			case "source_stopping":
+			case "target_starting":
 				break;
 		}
 	}, [confirmedDraftDiscard, interfaceSwitch.transition, owner]);
@@ -343,6 +355,10 @@ export function useSessionInterfaceSwitch(sessionId: string, session: WorkspaceS
 	));
 	const chatToTerminal = session?.mode === "chat" && target === "tui";
 	const cloudTerminalToChat = isCloud && session?.mode === "tui" && target === "chat";
+	const cloudOrgId = session?.cloud?.orgId;
+	useEffect(() => {
+		if (session?.mode === "tui" && cloudOrgId) recordCloudTerminalSelection(cloudOrgId, session.id, session.provider);
+	}, [cloudOrgId, session?.id, session?.mode, session?.provider]);
 	const begin = useCallback(async (
 		policy: Policy,
 		targetMode: Mode,

@@ -192,7 +192,9 @@ describe("createEventTransport", () => {
 		remoteA.emit("session_updated", JSON.stringify({ sessionId: "closed", payload: { conversationId: "closed-conversation" } }));
 		remoteA.emit("review_run_updated", JSON.stringify({ sessionId: "same", payload: { reviewId: "review-1", conversationId: "review-conversation" } }));
 		remoteA.emit("session_updated", JSON.stringify({ sessionId: "same", type: "session_updated", payload: { id: "same", sessionId: "same", reviewId: "review-2", reviewSurface: true, reviewerHandleId: "" } }));
-		// Conversation and review-surface events refresh only their target caches, not the host's lists.
+		remoteA.emit("session_updated", JSON.stringify({ projectId: "shop", type: "session_updated", payload: { sessionFolders: true } }));
+		expect(client.invalidateQueries).toHaveBeenCalledWith({ queryKey: ["session-folders", "box-a"] }, { cancelRefetch: false });
+		// Conversation, folder and review-surface events refresh only their target caches, not the host's lists.
 		expect(client.invalidateQueries).not.toHaveBeenCalledWith({ queryKey: ["remote-workspaces", "box-a"] }, { cancelRefetch: false });
 		expect(client.invalidateQueries).toHaveBeenCalledWith({ queryKey: ["reviewer-conversation", "box-a", "review-1"] }, { cancelRefetch: false });
 		expect(client.invalidateQueries).toHaveBeenCalledWith({ queryKey: ["session-reviews", "box-a", "same"] }, { cancelRefetch: false });
@@ -1861,6 +1863,47 @@ describe("board PR summaries and kept artifacts", () => {
 			expect(invalidate).toHaveBeenCalledWith({ queryKey: ["conversation", "chat-2"] }, { cancelRefetch: false });
 		} finally {
 			unsub();
+			disconnect();
+			client.clear();
+			vi.useRealTimers();
+		}
+	});
+
+	it("catches a closed orchestrator chat up as its events land, so it reopens current", async () => {
+		vi.useFakeTimers();
+		const client = new QueryClient({ defaultOptions: { queries: { retry: false } } });
+		const key = ["conversation", "orch-chat"] as const;
+		client.setQueryData(["workspaces"], [{ id: "ao", name: "ao", sessions: [{ id: "orch-chat", kind: "orchestrator", mode: "chat" }] }]);
+		client.setQueryData(key, {
+			pages: [{
+				conversationId: "conv-orch",
+				sessionId: "orch-chat",
+				harness: "claude-code",
+				mode: "chat",
+				controller: { state: "idle" },
+				turns: [],
+				items: [],
+				latestSequence: 1,
+				oldestSequence: 1,
+				hasMoreBefore: false,
+				settings: {},
+				activeBranchId: "b1",
+				nativeForkAvailableAfterSequence: 0,
+			}],
+			pageParams: [undefined],
+		});
+		remoteGetMock.mockResolvedValue({ data: {
+			conversationId: "conv-orch", sessionId: "orch-chat", mode: "chat", controller: "idle",
+			latestSequence: 3, messages: [], activities: [],
+		} });
+		const disconnect = createEventTransport(client).connect();
+		try {
+			emitLocal("session_updated", { sessionId: "orch-chat", payload: { conversationId: "conv-orch" } });
+			await vi.advanceTimersByTimeAsync(200);
+			expect(remoteGetMock).toHaveBeenCalledWith("/api/v1/sessions/{sessionId}/conversation", expect.objectContaining({ params: expect.objectContaining({ path: { sessionId: "orch-chat" } }) }));
+			expect(client.getQueryState(key)?.isInvalidated).toBe(false);
+			expect((client.getQueryData(key) as { pages: Array<{ latestSequence: number }> }).pages[0].latestSequence).toBe(3);
+		} finally {
 			disconnect();
 			client.clear();
 			vi.useRealTimers();

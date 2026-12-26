@@ -5,10 +5,11 @@ import { getEventsConnectionState, setEventsConnectionState } from "./events-con
 import { computeSseRetryDelayMs } from "./sse-backoff";
 import { workspaceQueryKey } from "../hooks/useWorkspaceQuery";
 import { keptArtifactsQueryKey } from "../hooks/useKeptArtifacts";
+import { sessionFoldersQueryKey } from "../hooks/useSessionFolders";
 import { sessionScmSummaryQueryKey, type SessionPRSummary } from "../hooks/useSessionScmSummary";
 import { samePRUrl } from "./pr-display";
 import type { WorkspaceSummary } from "../types/workspace";
-import { applyLiveChatDelta, clearLiveChatDeltas, conversationConfigOptionsQueryKey, conversationControllerState, conversationQueryKey, conversationQueryRoot, forgetRemoteConversationRereads, type LiveChatDelta, readConversationConfigOptionsNow, refreshLocalConversationTail, refreshRemoteConversationOnce } from "../hooks/useConversation";
+import { applyLiveChatDelta, clearLiveChatDeltas, conversationConfigOptionsQueryKey, conversationControllerState, conversationQueryKey, conversationQueryRoot, forgetRemoteConversationRereads, isLocalConversationRefreshing, keepsConversationCached, type LiveChatDelta, readConversationConfigOptionsNow, refreshLocalConversationOnce, refreshLocalConversationTail, refreshRemoteConversationOnce } from "../hooks/useConversation";
 import {
 	reviewerConversationQueryKey,
 	reviewerConversationQueryRoot,
@@ -129,6 +130,7 @@ export function createEventTransport(queryClient: QueryClient): EventTransport {
 			// sessions kept.
 			let allPRSummariesInvalidationPending = false;
 			let shellTerminalsInvalidationPending = false;
+			let sessionFoldersInvalidationPending = false;
 			let backgroundMembershipInvalidationPending = false;
 			let allConversationsInvalidationPending = false;
 			let allEditorHandoffsInvalidationPending = false;
@@ -237,6 +239,12 @@ export function createEventTransport(queryClient: QueryClient): EventTransport {
 					? query.getObserversCount() > 0
 					: Boolean(queryClient.getQueryCache().find({ queryKey, type: "active" }));
 				if (!isActive) {
+					// An event during the catch-up marks it, so the read goes round once more.
+					if (query?.state.data !== undefined && keepsConversationCached(queryClient, sessionId)) {
+						if (isLocalConversationRefreshing(queryClient, sessionId)) query.invalidate();
+						else refreshLocalConversationOnce(queryClient, sessionId);
+						return;
+					}
 					if (query && typeof query.getObserversCount === "function" && query.state.isInvalidated && query.state.fetchStatus !== "fetching") {
 						return;
 					}
@@ -276,6 +284,7 @@ export function createEventTransport(queryClient: QueryClient): EventTransport {
 				}
 				notifyManager.batch(() => {
 					invalidate(["remote-workspaces", hostId]);
+					invalidate(sessionFoldersQueryKey(hostId));
 					invalidate(["project", hostId]);
 					invalidate(["project-config", hostId]);
 					// A reconnect may follow a host restart, which settles stranded rows.
@@ -351,11 +360,14 @@ export function createEventTransport(queryClient: QueryClient): EventTransport {
 								const decoded = JSON.parse(String((event as MessageEvent).data)) as {
 									type?: unknown;
 									sessionId?: unknown;
-									payload?: { conversationId?: unknown; reviewId?: unknown; reviewSurface?: unknown; interfaceTransitionId?: unknown; shellTerminalHandleId?: unknown; turnSettings?: unknown };
+									payload?: { conversationId?: unknown; reviewId?: unknown; reviewSurface?: unknown; interfaceTransitionId?: unknown; shellTerminalHandleId?: unknown; turnSettings?: unknown; sessionFolders?: unknown };
 								};
 								const payload = typeof decoded.payload === "object" && decoded.payload !== null ? decoded.payload : undefined;
 								const sessionId = typeof decoded.sessionId === "string" && decoded.sessionId ? decoded.sessionId : undefined;
-								if (payload?.reviewSurface === true && sessionId) {
+								if (payload?.sessionFolders === true) {
+									invalidate(sessionFoldersQueryKey(hostId));
+									conversationOnly = true;
+								} else if (payload?.reviewSurface === true && sessionId) {
 									invalidate(sessionReviewsQueryKey(sessionId, hostId));
 									if (typeof payload.reviewId === "string" && payload.reviewId) {
 										invalidate(["reviewer-conversation", hostId, payload.reviewId]);
@@ -469,6 +481,10 @@ export function createEventTransport(queryClient: QueryClient): EventTransport {
 						invalidate(shellTerminalsQueryKey);
 						shellTerminalsInvalidationPending = false;
 					}
+					if (sessionFoldersInvalidationPending) {
+						invalidate(sessionFoldersQueryKey());
+						sessionFoldersInvalidationPending = false;
+					}
 					if (workspaceInvalidationPending) {
 						invalidate(workspaceQueryKey);
 						invalidate(sessionUsageQueryRoot);
@@ -575,6 +591,7 @@ export function createEventTransport(queryClient: QueryClient): EventTransport {
 				const prSummarySessions: string[] = [];
 				if (event === undefined || event.type === "session_created" || event.type === "session_deleted") backgroundMembershipInvalidationPending = true;
 				if (event === undefined) {
+					sessionFoldersInvalidationPending = true;
 					clearLiveChatDeltas(queryClient);
 					allConversationsInvalidationPending = true;
 					allEditorHandoffsInvalidationPending = true;
@@ -611,6 +628,7 @@ export function createEventTransport(queryClient: QueryClient): EventTransport {
 										fromSession?: unknown;
 										toSession?: unknown;
 										projectId?: unknown;
+										sessionFolders?: unknown;
 								  })
 								: undefined;
 						if (typeof decoded.sessionId === "string" && decoded.sessionId) prSummarySessions.push(decoded.sessionId);
@@ -622,6 +640,10 @@ export function createEventTransport(queryClient: QueryClient): EventTransport {
 						// A PR moved between sessions changes both of their summaries.
 						for (const sessionId of [payload?.fromSession, payload?.toSession]) {
 							if (typeof sessionId === "string" && sessionId) prSummarySessions.push(sessionId);
+						}
+						if (payload?.sessionFolders === true) {
+							sessionFoldersInvalidationPending = true;
+							conversationOnly = true;
 						}
 						// A shell's program title changed; only the shell list shows it.
 						if (typeof payload?.shellTerminalHandleId === "string") {
@@ -731,6 +753,7 @@ export function createEventTransport(queryClient: QueryClient): EventTransport {
 					backgroundMembershipInvalidationPending ||
 					pendingTaskSessions.size > 0 ||
 					shellTerminalsInvalidationPending ||
+					sessionFoldersInvalidationPending ||
 					workspaceInvalidationPending ||
 					allEventScopedCachesInvalidationPending ||
 					allEditorHandoffsInvalidationPending ||

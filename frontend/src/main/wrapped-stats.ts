@@ -1,6 +1,6 @@
 import os from "node:os";
 import path from "node:path";
-import Database from "better-sqlite3";
+import { DatabaseSync, type SQLInputValue } from "node:sqlite";
 import type { WrappedSession, WrappedStats } from "../shared/wrapped";
 
 type Row = Record<string, string | number | null>;
@@ -31,16 +31,18 @@ const sum = <T>(items: Iterable<T>, of: (item: T) => number) => {
 
 /** Reads one year of local activity as numbers only: no prompts, titles, names or paths. Null when there were no sessions. */
 export function readWrappedStats(file: string, year: number): WrappedStats | null {
-	const db = new Database(file, { readonly: true, fileMustExist: true, timeout: 5_000 });
+	const db = new DatabaseSync(file, { readOnly: true, timeout: 5_000 });
 	try {
-		return db.transaction(() => collect(db, year))();
+		// One read transaction, so every number comes from the same moment.
+		db.exec("begin");
+		return collect(db, year);
 	} finally {
 		db.close();
 	}
 }
 
-function collect(db: Database, year: number): WrappedStats | null {
-	const all = (sql: string, ...args: unknown[]) => db.prepare(sql).all(...args) as Row[];
+function collect(db: DatabaseSync, year: number): WrappedStats | null {
+	const all = (sql: string, ...args: SQLInputValue[]) => db.prepare(sql).all(...args) as Row[];
 	const columns = (table: string) => new Set(all(`select name from pragma_table_info('${table}')`).map((row) => String(row.name)));
 	const range = [`${year - 1}-12-31`, `${year + 1}-01-02`];
 	const inYear = (date: Date | null): date is Date => date !== null && date.getFullYear() === year;
@@ -48,7 +50,7 @@ function collect(db: Database, year: number): WrappedStats | null {
 	const sessionColumns = columns("sessions");
 	const start = new Date(year, 0, 1).getTime();
 	const end = new Date(year + 1, 0, 1).getTime();
-	db.function("in_year", (value: unknown) => Number(inYear(parseStoredTime(value))));
+	db.function("in_year", (value) => Number(inYear(parseStoredTime(value))));
 	const sessions = all(
 		`select id, kind, project_id, created_at from sessions where created_at < ?${sessionColumns.has("is_task_preparation") ? " and is_task_preparation = 0" : ""}`,
 		range[1],
